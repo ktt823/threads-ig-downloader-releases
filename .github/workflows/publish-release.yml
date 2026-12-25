@@ -1,0 +1,85 @@
+name: Publish Release Assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v2.2.0)"
+        required: true
+        type: string
+      staging_ref:
+        description: "Temporary branch containing the 7 public release assets"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout staging branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.staging_ref }}
+
+      - name: Validate tag and public assets manifest
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid release tag '${TAG}'"
+            exit 1
+          fi
+          node -e '
+            const fs = require("fs");
+            const crypto = require("crypto");
+            const assert = require("assert");
+            const expected = [
+              "threads-ig.user.js",
+              "shortcuts-import.json",
+              "threads-ig-extension.zip",
+              "bookmarklet.txt",
+              "scriptable_parser.js",
+              "shortcut_inline_parser.html",
+            ];
+            const v = JSON.parse(fs.readFileSync("version.json", "utf8"));
+            assert.strictEqual(v.tag, process.env.TAG, `version.json tag (${v.tag}) != ${process.env.TAG}`);
+            assert.deepStrictEqual(Object.keys(v.assets).sort(), [...expected].sort());
+            for (const name of expected) {
+              const buf = fs.readFileSync(name);
+              assert.ok(buf.length > 0, `Empty asset: ${name}`);
+              assert.strictEqual(buf.length, v.assets[name].size, `Size mismatch: ${name}`);
+              assert.strictEqual(crypto.createHash("sha256").update(buf).digest("hex"), v.assets[name].sha256, `SHA-256 mismatch: ${name}`);
+            }
+            console.log("[PASS] Verified all 7 public release assets against version.json");
+          '
+
+      - name: Publish public release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          PUBLIC_ASSETS=(
+            threads-ig.user.js
+            shortcuts-import.json
+            threads-ig-extension.zip
+            bookmarklet.txt
+            scriptable_parser.js
+            shortcut_inline_parser.html
+            version.json
+          )
+          NOTES=$'Threads / Instagram 下載工具 '"${TAG}"$' 公開安裝與自動更新檔案。\n\n- 瀏覽器腳本（Tampermonkey / Userscripts，內建自動更新）：`threads-ig.user.js`\n- Android（HTTP Request Shortcuts v4.10.0+ 一鍵匯入／更新，保留 Cookie）：`shortcuts-import.json`\n- 電腦 Chrome 擴充功能：`threads-ig-extension.zip`\n- iPhone Scriptable / 純捷徑範本：`scriptable_parser.js`、`shortcut_inline_parser.html`\n- 書籤版：`bookmarklet.txt`\n- 版本與 SHA-256 校驗清單：`version.json`\n\n固定最新版本下載前綴：https://github.com/'"${GITHUB_REPOSITORY}"$'/releases/latest/download/'
+
+          if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${PUBLIC_ASSETS[@]}" -R "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "$TAG" -R "${GITHUB_REPOSITORY}" --title "Threads / IG Downloader ${TAG}" --notes "$NOTES" --latest
+          else
+            gh release create "$TAG" "${PUBLIC_ASSETS[@]}" \
+              -R "${GITHUB_REPOSITORY}" \
+              --target main \
+              --title "Threads / IG Downloader ${TAG}" \
+              --notes "$NOTES" \
+              --latest
+          fi
